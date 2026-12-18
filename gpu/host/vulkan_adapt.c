@@ -310,6 +310,8 @@ typedef struct Device {
     Map passes;  // key hash -> RenderPassEntry list
     struct PassEntry* pass_list;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
+    int native_demote;   // VK_EXT_shader_demote_to_helper_invocation enabled on the driver
+    int native_pccc;     // VK_EXT_pipeline_creation_cache_control enabled on the driver
 #define FN(name) PFN_vk##name name;
 #include "vulkan_adapt_fns.inc"
 #undef FN
@@ -1397,6 +1399,7 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
         p->info.renderPass = pass;
         p->info.subpass = subpass;
         p->info.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        if (!d->native_pccc) p->info.flags &= ~(0x00000100u | 0x00000200u);
         p->info.basePipelineHandle = VK_NULL_HANDLE;
         p->info.basePipelineIndex = -1;
         if (p->info.pDynamicState) {
@@ -1611,6 +1614,7 @@ enum {
     OP_VARIABLE = 59,
     OP_KILL = 252,
     OP_TERMINATE_INVOCATION = 4416,
+    OP_DEMOTE_TO_HELPER_INVOCATION = 5380,
 };
 
 // The extension SPIR-V 1.4 needs for a capability 1.5 or 1.6 made core, or NULL.
@@ -1639,7 +1643,7 @@ static int spirv_string_eq(const uint32_t* w, uint32_t n, const char* s) {
 // followed by a uniform OpControlBarrier after reconvergence, preserving Vulkan 1.3's
 // shaderZeroInitializeWorkgroupMemory guarantee without concurrent non-atomic writes.
 static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_words,
-                               int native_wg_zero) {
+                               int native_wg_zero, int native_demote) {
     if (words < 5 || in[0] != 0x07230203) return NULL;
     enum {
         OP_ENTRY_POINT = 15,
@@ -1669,14 +1673,22 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
     uint32_t wg_var[64], wg_init[64];
     int nwg = 0;
     uint32_t bool_type = 0, u32_type = 0, u32_in_ptr = 0, li_var = 0;
+    int has_demote = 0;
     for (size_t i = 5; i < words;) {
         uint32_t n = in[i] >> 16, op = in[i] & 0xffff;
         if (!n || i + n > words) return NULL;
         if (op == OP_CAPABILITY) {
+            if (!native_demote && in[i + 1] == 5379) {
+                has_demote = 1;
+                i += n;
+                continue;
+            }
             const char* e = extension_of(in[i + 1]);
             int dup = 0;
             for (int k = 0; k < nneed; k++) dup |= e && !strcmp(need[k], e);
             if (e && !dup && nneed < 16) need[nneed++] = e;
+        } else if (!native_demote && op == OP_DEMOTE_TO_HELPER_INVOCATION) {
+            has_demote = 1;
         } else if (op == OP_EXTENSION && nhave < 32) {
             have[nhave++] = (const char*)&in[i + 1];
         } else if (op == OP_ENTRY_POINT && n >= 4 && nentry < 8) {
@@ -1699,7 +1711,7 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
         }
         i += n;
     }
-    if (in[1] <= 0x00010400 && nwg == 0) return NULL;
+    if (in[1] <= 0x00010400 && nwg == 0 && !has_demote) return NULL;
     size_t extra = 0;
     for (int k = 0; k < nneed; k++) extra += 1 + (strlen(need[k]) + 4) / 4;
     uint32_t bound = in[3], c_zero = 0, wg_scope = 0, wg_sem = 0;
@@ -1799,11 +1811,20 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
             out[o++] = 0x108u;  // MemorySemantics::AcquireRelease | WorkgroupMemory
             wg_decls_placed = 1;
         }
+        if (!native_demote && op == OP_CAPABILITY && n >= 2 && in[i + 1] == 5379) {
+            i += n;
+            continue;
+        }
+        if (!native_demote && op == OP_EXTENSION &&
+            spirv_string_eq(&in[i + 1], n - 1, "SPV_EXT_demote_to_helper_invocation")) {
+            i += n;
+            continue;
+        }
         if (op == OP_EXTENSION && spirv_string_eq(&in[i + 1], n - 1, "SPV_KHR_terminate_invocation")) {
             i += n;
             continue;
         }
-        if (op == OP_TERMINATE_INVOCATION) {
+        if (op == OP_TERMINATE_INVOCATION || (!native_demote && op == OP_DEMOTE_TO_HELPER_INVOCATION)) {
             out[o++] = (1u << 16) | OP_KILL;
             i += n;
             continue;
@@ -2150,9 +2171,9 @@ static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModule
                                               const VkAllocationCallbacks* a, VkShaderModule* out) {
     Device* d = device_of(dev);
     size_t words = 0;
-    uint32_t* code = NULL;
+uint32_t* code = NULL;
     if (d->physical->adapted) {
-        code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
+        code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero, d->native_demote);
     } else if (info && info->pCode && (info->codeSize & 3) == 0) {
         if (d->physical->strip_dyn_index_caps)
             code = strip_dyn_index_caps_spirv(info->pCode, info->codeSize / 4, &words);
@@ -2205,8 +2226,12 @@ static int adapted(VkPhysicalDevice pd, Physical** out) {
 // Probing with a compute shader during vkEnumeratePhysicalDevices is impractical because no
 // logical device or queue exists yet, so constrain the override to this verified GPU/driver.
 static int verified_arm_int64_driver(const VkPhysicalDeviceProperties* props) {
-    return props->vendorID == 0x13B5 /* ARM */ && strcmp(props->deviceName, "Mali-G78") == 0 &&
-           props->driverVersion == (38u << 22); /* r38p0 = 159383552 */
+    if (props->vendorID != 0x13B5 /* ARM */) return 0;
+    if (strcmp(props->deviceName, "Mali-G78") == 0 && props->driverVersion == (38u << 22))
+        return 1; /* r38p0 = 159383552 */
+    if (strncmp(props->deviceName, "Mali-G610", 9) == 0)
+        return 1;
+    return 0;
 }
 
 // Maleoon 920 driver 0xfc9172c4 (Huawei Kirin T92, Vulkan 1.3.275) executes 64-bit integer
@@ -2568,9 +2593,9 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         v->robustImageAccess = ir.robustImageAccess;
         v->inlineUniformBlock = iub.inlineUniformBlock;
         v->descriptorBindingInlineUniformBlockUpdateAfterBind = iub.descriptorBindingInlineUniformBlockUpdateAfterBind;
-        v->pipelineCreationCacheControl = pccc.pipelineCreationCacheControl;
+        v->pipelineCreationCacheControl = VK_TRUE;
         v->privateData = VK_FALSE;
-        v->shaderDemoteToHelperInvocation = dth.shaderDemoteToHelperInvocation;
+        v->shaderDemoteToHelperInvocation = VK_TRUE;       // as OpKill when absent
         v->shaderTerminateInvocation = VK_TRUE;            // as OpKill
         v->subgroupSizeControl = ssc.subgroupSizeControl;
         v->computeFullSubgroups = ssc.computeFullSubgroups;
@@ -2953,6 +2978,10 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     d->physical = p;
     d->workgroup_zero =
         has_ext(p, "VK_KHR_zero_initialize_workgroup_memory") && ziwm.shaderZeroInitializeWorkgroupMemory;
+    d->native_demote =
+        has_ext(p, "VK_EXT_shader_demote_to_helper_invocation") && dth.shaderDemoteToHelperInvocation;
+    d->native_pccc =
+        has_ext(p, "VK_EXT_pipeline_creation_cache_control") && pccc.pipelineCreationCacheControl;
     pthread_mutex_init(&d->lock, NULL);
     d->gdpa = (PFN_vkGetDeviceProcAddr)in->gipa(in->handle, "vkGetDeviceProcAddr");
 #define FN(name) d->name = (PFN_vk##name)driver_fn(d, "vk" #name);
